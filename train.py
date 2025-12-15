@@ -36,7 +36,7 @@ model = PPO(
 model.set_logger(new_logger)
 
 print("开始训练 (正在记录 Loss 到 CSV)...")
-TIMESTEPS = 500000 
+TIMESTEPS = 300000 
 model.learn(total_timesteps=TIMESTEPS)
 
 # 6. 保存

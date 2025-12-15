@@ -148,5 +148,5 @@ if __name__ == "__main__":
     ]
     
     for s in scenarios:
-        visualize_scenario(model_path, s, run_id=1)
-        # visualize_scenario(model_path, s, run_id=2) # 可以根据需要取消注释
+        visualize_scenario(model_path, s, run_id=1) # 测试的id为1
+        # visualize_scenario(model_path, s, run_id=2) # 测试的id为2

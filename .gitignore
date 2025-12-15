@@ -1,0 +1,24 @@
+# Python 编译文件
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 训练结果与日志 (体积大，变动快)
+train_result/
+result/
+logs/
+
+# 训练好的模型 (通常很大，建议只保留最好的或通过 LFS 管理，初期建议忽略)
+models/
+*.zip
+*.pth
+
+# 环境配置与系统文件
+.env
+.DS_Store
+.vscode/
+.idea/
+
+# 虚拟环境 (如果有)
+venv/
+env/
