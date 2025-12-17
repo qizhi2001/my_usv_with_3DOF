@@ -4,24 +4,16 @@ import numpy as np
 import math
 
 class ShipDynamics:
-    """
-    3-DOF 耦合动力学模型 (V2.1: 稳定化推力矢量版)
-    保留了推力与舵角的耦合，确保物理真实性，同时具备良好的可控性。
-    """
+    """ 3-DOF 动力学模型 """
     def __init__(self, dt=0.1):
         self.dt = dt
-        
-        # --- 物理参数 ---
         self.m = 25.0   
         self.Iz = 10.0  
         self.L = 1.0    
         self.arm_length = 0.5 * self.L 
-        
-        # --- 阻尼系数 ---
         self.Xu = -5.0   
         self.Yv = -20.0  
-        self.Nr = -25.0  # 高旋转阻尼
-
+        self.Nr = -25.0  
         self.nu = np.zeros(3) 
         self.eta = np.zeros(3) 
 
@@ -30,40 +22,35 @@ class ShipDynamics:
         self.nu = np.zeros(3, dtype=np.float32)
 
     def step(self, action):
-        """
-        action[0]: 油门 (0~1)
-        action[1]: 舵角 (-1~1)
-        """
-        # --- 1. 物理输入 ---
-        thrust_cmd = np.clip(action[0], 0, 1.0)
-        thrust_force = thrust_cmd * 50.0
+        # [核心修改] 强制动量机制
+        # action[0] 是推力指令 (-1 ~ 1)
+        # 我们将其映射到 (0.3 ~ 1.0)，确保它永远有 30% 的动力
+        # 这样它就没法“停车”了，必须在运动中避障
+        raw_thrust = (action[0] + 1.0) / 2.0 # 映射到 0~1
+        clamped_thrust = 0.3 + 0.7 * raw_thrust # 映射到 0.3~1.0
+        
+        thrust_force = clamped_thrust * 50.0
         
         rudder_cmd = np.clip(action[1], -1.0, 1.0)
-        rudder_angle = rudder_cmd * 0.52 # +/- 30度
+        rudder_angle = rudder_cmd * 0.52 
 
-        # --- 2. 推力矢量分解 ---
         fx = thrust_force * math.cos(rudder_angle)
         fy = -thrust_force * math.sin(rudder_angle) 
         moment = fy * (-self.arm_length) * 0.8 
 
-        # --- 3. 动力学解算 ---
         u, v, r = self.nu
-        
         u_dot = (fx + self.Xu * u) / self.m
         v_dot = (fy + self.Yv * v) / self.m
         r_dot = (moment + self.Nr * r) / self.Iz
 
-        # --- 4. 积分与更新 ---
         self.nu[0] += u_dot * self.dt
         self.nu[1] += v_dot * self.dt
         self.nu[2] += r_dot * self.dt
-        
         self.nu = np.clip(self.nu, [-3, -3, -2], [10, 3, 2])
         
         psi = self.eta[2]
         c = np.cos(psi)
         s = np.sin(psi)
-        
         x_dot = c * self.nu[0] - s * self.nu[1]
         y_dot = s * self.nu[0] + c * self.nu[1]
         psi_dot = self.nu[2]
@@ -72,7 +59,6 @@ class ShipDynamics:
         self.eta[1] += y_dot * self.dt
         self.eta[2] += psi_dot * self.dt
         self.eta[2] = self._normalize_angle(self.eta[2])
-
         return self.eta, self.nu
 
     def _normalize_angle(self, angle):
@@ -86,241 +72,188 @@ class USVColregsEnv(gym.Env):
         super(USVColregsEnv, self).__init__()
         self.dt = 0.5
         self.dynamics = ShipDynamics(dt=0.1) 
-        
         self.collision_distance = 10.0
-        self.success_distance = 10.0
-        self.goal_pos = np.array([100.0, 100.0])
+        self.success_distance = 15.0
         
-        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(17,), dtype=np.float32)
+        # [修改] 固定起终点
+        self.start_pos = np.array([0.0, 50.0])
+        self.goal_pos = np.array([300.0, 50.0])
+        
+        self.max_obstacles = 5 
+        self.num_obstacles_in_env = 5 
+        
+        obs_dim = 6 + 2 + self.max_obstacles * 4 + 2
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32)
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         
-        if options and 'scenario' in options:
-            self.scenario = options['scenario']
-        else:
-            scenarios = ['crossing_right', 'head_on', 'overtaking']
-            self.scenario = np.random.choice(scenarios)
-
-        goal_angle = math.atan2(100, 100)
-        start_angle = goal_angle + np.random.uniform(-0.5, 0.5)
+        # [修改] 固定起点 (0, 50)
+        self.start_pos = np.array([0.0, 50.0])
+        self.goal_pos = np.array([300.0, 50.0])
         
-        self.dynamics.reset(0.0, 0.0, start_angle)
+        self.dynamics.reset(0.0, 50.0, 0.0) 
         self.state = np.concatenate([self.dynamics.eta, self.dynamics.nu])
         self.last_action = np.array([0.0, 0.0])
-        self.obs_state = self._spawn_obstacle(self.scenario)
-        self.step_count = 0
-        self.max_steps = 500 
-        self.prev_dist_to_goal = np.linalg.norm(self.goal_pos - self.state[0:2])
         
+        # 障碍物依然随机，保证泛化性
+        self.obstacles = self._spawn_random_obstacles()
+        
+        self.step_count = 0
+        self.max_steps = 1500 
+        self.prev_dist_to_goal = np.linalg.norm(self.goal_pos - self.state[0:2])
         return self._get_obs(), {}
 
-    def _spawn_obstacle(self, scenario):
-        if scenario == 'crossing_right':
-            obs_start = np.array([100.0, 50.0])
-            obs_goal = np.array([-50.0, 50.0])
-            obs_speed = 3.0
-        elif scenario == 'head_on':
-            obs_start = np.array([80.0, 80.0])
-            obs_goal = np.array([-20.0, -20.0])
-            obs_speed = 3.0
-        elif scenario == 'overtaking':
-            obs_start = np.array([30.0, 30.0])
-            obs_goal = np.array([150.0, 150.0])
-            obs_speed = 1.5 
-        else:
-            obs_start = np.array([50, 50])
-            obs_goal = np.array([50, 50])
-            obs_speed = 0
+    def _spawn_random_obstacles(self):
+        obstacles = []
+        for _ in range(self.num_obstacles_in_env):
+            valid_pos = False
+            attempts = 0
+            while not valid_pos and attempts < 100:
+                rx = np.random.uniform(50, 280)
+                ry = np.random.uniform(15, 85)
+                r_head = np.random.uniform(-math.pi, math.pi)
+                r_spd = np.random.uniform(0.5, 2.0)
+                
+                dist_to_usv = np.linalg.norm([rx - self.state[0], ry - self.state[1]])
+                too_close = False
+                for existing in obstacles:
+                    if np.linalg.norm([rx - existing[0], ry - existing[1]]) < 20:
+                        too_close = True; break
+                
+                if dist_to_usv > 60.0 and not too_close:
+                    obstacles.append(np.array([rx, ry, r_head, r_spd]))
+                    valid_pos = True
+                attempts += 1
+            if not valid_pos: obstacles.append(np.array([400.0, 400.0, 0, 0]))
+        return obstacles
 
-        angle = math.atan2(obs_goal[1] - obs_start[1], obs_goal[0] - obs_start[0])
-        return np.array([obs_start[0], obs_start[1], angle, obs_speed])
+    def _calculate_cross_track_error(self):
+        p = self.state[0:2]; a = self.start_pos; b = self.goal_pos
+        ab = b - a; ap = p - a
+        t = np.dot(ap, ab) / np.dot(ab, ab)
+        t = np.clip(t, 0, 1)
+        closest_point = a + t * ab
+        return np.linalg.norm(p - closest_point)
 
-    def _calculate_dcpa_tcpa(self):
-        # 完整的 DCPA/TCPA 计算逻辑
-        p_usv = self.state[0:2]
-        psi = self.state[2]
+    def _calculate_dcpa_tcpa(self, obs_state):
+        p_usv = self.state[0:2]; psi = self.state[2]
         u, v = self.state[3], self.state[4]
-        v_usv_x = u * math.cos(psi) - v * math.sin(psi)
-        v_usv_y = u * math.sin(psi) + v * math.cos(psi)
-        v_usv = np.array([v_usv_x, v_usv_y])
-
-        p_obs = self.obs_state[0:2]
-        v_obs_mag = self.obs_state[3]
-        psi_obs = self.obs_state[2]
+        v_usv = np.array([u * math.cos(psi) - v * math.sin(psi), u * math.sin(psi) + v * math.cos(psi)])
+        p_obs = obs_state[0:2]; v_obs_mag = obs_state[3]; psi_obs = obs_state[2]
         v_obs = np.array([v_obs_mag * math.cos(psi_obs), v_obs_mag * math.sin(psi_obs)])
-
-        delta_p = p_obs - p_usv
-        delta_v = v_obs - v_usv
+        delta_p = p_obs - p_usv; delta_v = v_obs - v_usv
         dv_sq = np.dot(delta_v, delta_v)
-
-        if dv_sq < 1e-6:
-            tcpa = 0.0
-            dcpa = np.linalg.norm(delta_p)
-        else:
-            tcpa = -np.dot(delta_p, delta_v) / dv_sq
-            if tcpa < 0:
-                dcpa = np.linalg.norm(delta_p)
-            else:
-                p_future = delta_p + delta_v * tcpa
-                dcpa = np.linalg.norm(p_future)
+        if dv_sq < 1e-6: return np.linalg.norm(delta_p), 0.0
+        tcpa = -np.dot(delta_p, delta_v) / dv_sq
+        if tcpa < 0: dcpa = np.linalg.norm(delta_p)
+        else: dcpa = np.linalg.norm(delta_p + delta_v * tcpa)
         return dcpa, tcpa
 
     def _get_obs(self):
+        scale_x, scale_y = 300.0, 100.0
+        obs_list = [self.state[0]/scale_x, self.state[1]/scale_y, self.state[2]/3.14, self.state[3]/10.0, self.state[4], self.state[5]]
         dist_goal = np.linalg.norm(self.goal_pos - self.state[0:2])
         angle_goal = math.atan2(self.goal_pos[1] - self.state[1], self.goal_pos[0] - self.state[0])
         rel_angle_goal = self._normalize_angle(angle_goal - self.state[2])
+        obs_list.extend([dist_goal/scale_x, rel_angle_goal/3.14])
         
-        dist_obs = np.linalg.norm(self.obs_state[0:2] - self.state[0:2])
-        angle_obs = math.atan2(self.obs_state[1] - self.state[1], self.obs_state[0] - self.state[0])
-        rel_angle_obs = self._normalize_angle(angle_obs - self.state[2])
-        
-        dcpa, tcpa = self._calculate_dcpa_tcpa()
-        
-        obs = np.array([
-            self.state[0] / 200.0, 
-            self.state[1] / 200.0,
-            self.state[2] / 3.14,
-            self.state[3] / 10.0,
-            dist_goal / 200.0, 
-            rel_angle_goal / 3.14,
-            self.obs_state[0] / 200.0, 
-            self.obs_state[1] / 200.0, 
-            self.obs_state[3] / 5.0, 
-            self.obs_state[2] / 3.14, 
-            rel_angle_obs / 3.14,
-            self.last_action[0], 
-            self.last_action[1],
-            np.clip(dcpa / 100.0, -5, 5),
-            np.clip(tcpa / 100.0, -5, 5),
-            self.state[4], 
-            self.state[5]
-        ], dtype=np.float32)
-        return np.nan_to_num(obs)
+        obs_dists = []
+        for obs in self.obstacles:
+            dist = np.linalg.norm(obs[0:2] - self.state[0:2])
+            obs_dists.append((dist, obs))
+        obs_dists.sort(key=lambda x: x[0])
+        for i in range(self.max_obstacles):
+            if i < len(obs_dists):
+                obs = obs_dists[i][1]
+                rel_x = (obs[0] - self.state[0]) / scale_x
+                rel_y = (obs[1] - self.state[1]) / scale_y
+                rel_psi = self._normalize_angle(obs[2] - self.state[2])
+                obs_list.extend([rel_x, rel_y, obs[3]/5.0, rel_psi/3.14])
+            else: obs_list.extend([0.0, 0.0, 0.0, 0.0]) 
+        obs_list.extend([self.last_action[0], self.last_action[1]])
+        return np.array(obs_list, dtype=np.float32)
 
-    # --- 新增: COLREGs 局面判断 ---
-    def _get_encounter_situation(self):
-        """
-        判断会遇局面
-        返回: 'head_on', 'crossing_give_way', 'crossing_stand_on', 'overtaking', 'safe'
-        """
-        dx = self.obs_state[0] - self.state[0]
-        dy = self.obs_state[1] - self.state[1]
-        dist = np.linalg.norm([dx, dy])
-        
-        # 距离较远时不考虑规则
-        if dist > 60.0:
-            return 'safe'
-
+    def _get_encounter_situation(self, obs_state):
+        dx = obs_state[0] - self.state[0]; dy = obs_state[1] - self.state[1]
         usv_psi = self.state[2]
-        # 计算目标相对方位角 (Bearing)
-        bearing = self._normalize_angle(math.atan2(dy, dx) - usv_psi)
-        bearing_deg = np.degrees(bearing)
-
-        # 计算目标相对航向 (Aspect)
-        obs_psi = self.obs_state[2]
-        aspect = self._normalize_angle(obs_psi - usv_psi - math.pi)
-        aspect_deg = np.degrees(aspect)
-
-        # 1. 对遇 (Head-on): 相对方位在正前方 +/- 15度，且航向相反
-        if -15 < bearing_deg < 15 and abs(aspect_deg) < 30:
-            return 'head_on'
-
-        # 2. 交叉 (Crossing)
-        # 目标在右舷 (0 ~ 112.5度) -> 本船是让路船 (Give-way)
-        if 0 < bearing_deg < 112.5:
-            return 'crossing_give_way'
-        
-        # 目标在左舷 (-112.5 ~ 0度) -> 本船是直航船 (Stand-on)
-        if -112.5 < bearing_deg <= 0:
-            return 'crossing_stand_on'
-            
-        # 3. 追越 (Overtaking) - 简化判定，如果在后方
-        if abs(bearing_deg) > 112.5:
-            return 'overtaking'
-
+        bearing_deg = np.degrees(self._normalize_angle(math.atan2(dy, dx) - usv_psi))
+        aspect_deg = np.degrees(self._normalize_angle(obs_state[2] - usv_psi - math.pi))
+        if -15 < bearing_deg < 15 and abs(aspect_deg) < 45: return 'head_on'
+        if 0 < bearing_deg < 112.5: return 'crossing_give_way'
+        if -112.5 < bearing_deg <= 0: return 'crossing_stand_on'
+        if abs(bearing_deg) > 112.5: return 'overtaking'
         return 'safe'
 
     def step(self, action):
         self.step_count += 1
         if np.any(np.isnan(action)): action = np.zeros(2)
-
-        # 物理步进
         for _ in range(5):
             self.dynamics.step(action)
-            self.obs_state[0] += self.obs_state[3] * math.cos(self.obs_state[2]) * self.dynamics.dt
-            self.obs_state[1] += self.obs_state[3] * math.sin(self.obs_state[2]) * self.dynamics.dt
-
+            for obs in self.obstacles:
+                obs[0] += obs[3] * math.cos(obs[2]) * self.dynamics.dt
+                obs[1] += obs[3] * math.sin(obs[2]) * self.dynamics.dt
         self.state = np.concatenate([self.dynamics.eta, self.dynamics.nu])
         self.last_action = action
 
-        # =================================================================
-        # 奖励函数 (包含 COLREGs 逻辑)
-        # =================================================================
         reward = 0.0
-        done = False
-        truncated = False
-        
+        done = False; truncated = False
         dist_to_goal = np.linalg.norm(self.goal_pos - self.state[0:2])
-        dist_obs = np.linalg.norm(self.state[0:2] - self.obs_state[0:2])
-        dcpa, tcpa = self._calculate_dcpa_tcpa()
         
-        # 1. 基础引导奖励
-        reward += (self.prev_dist_to_goal - dist_to_goal) * 10.0
-        reward -= 0.05 # 时间惩罚
-
-        # 2. COLREGs 规则奖励 (核心)
-        encounter = self._get_encounter_situation()
-        rudder_action = action[1] # >0 为左转, <0 为右转 (通常定义: 左舵为正)
+        # [核心修改] 奖励函数 V15: 强制流体运动
         
-        # 只有在有碰撞风险时才应用规则惩罚 (DCPA < 15m)
-        if dist_obs < 60.0 and dcpa < 15.0:
+        # 1. 进度奖励 (Flow Reward): 朝向目标前进的每一步都给高分
+        progress = self.prev_dist_to_goal - dist_to_goal
+        if progress > 0:
+            reward += progress * 2.0 # 只要在靠近，就疯狂给分
+        else:
+            reward += progress * 3.0 # 如果在远离，就重重扣分
             
-            if encounter == 'head_on':
-                # 对遇：严禁左转 (action[1] > 0)
-                if rudder_action > 0.05:
-                    reward -= 1.0 * rudder_action # 惩罚左转幅度
-                # 鼓励右转
-                elif rudder_action < -0.05:
-                    reward += 0.1 * abs(rudder_action)
-
-            elif encounter == 'crossing_give_way':
-                # 让路船 (目标在右)：严禁左转抢船头
-                if rudder_action > 0.05:
-                    reward -= 1.0 * rudder_action
-                # 鼓励从船尾通过 (右转)
-                elif rudder_action < -0.05:
-                    reward += 0.1 * abs(rudder_action)
-
-            elif encounter == 'crossing_stand_on':
-                # 直航船 (目标在左)：应保持航向，避免大幅转向（尤其是向左向着对方转）
-                if abs(rudder_action) > 0.2:
-                    reward -= 0.2 * abs(rudder_action)
-
-            # 危险接近惩罚 (通用)
-            if dcpa < 10.0:
-                reward -= 1.0 / (dcpa + 0.1)
-
-        # 3. 终止条件
-        if dist_obs < self.collision_distance:
-            reward -= 1000.0
-            done = True
-            print(f"Collision! {self.scenario}")
+        # 2. 基础时间惩罚 (无论动不动都扣，逼它快跑)
+        reward -= 0.05 
         
+        # 3. 循迹误差 (CTE)
+        cte = self._calculate_cross_track_error()
+        if cte > 5.0: reward -= 0.05 * (cte - 5.0) / 10.0 
+
+        # 4. 岸线禁区
+        if self.state[1] < 10.0 or self.state[1] > 90.0: reward -= 1.0 
+
+        collision = False; min_dcpa = float('inf')
+        for obs in self.obstacles:
+            dist = np.linalg.norm(self.state[0:2] - obs[0:2])
+            if dist < self.collision_distance: collision = True
+            
+            if dist < 100.0:
+                dcpa, tcpa = self._calculate_dcpa_tcpa(obs)
+                if dcpa < min_dcpa: min_dcpa = dcpa
+                
+                # 危险区惩罚
+                if dcpa < 15.0 and tcpa > 0 and tcpa < 40: reward -= 0.05 / (dcpa + 0.1)
+                
+                # 规则奖励 (稍微降低权重，避免它为了规则而停滞不前)
+                if dist < 80.0 and dcpa < 20.0:
+                    encounter = self._get_encounter_situation(obs)
+                    rudder = action[1]
+                    if encounter == 'head_on':
+                        if rudder > 0.05: reward -= 0.05 * abs(rudder)
+                        elif rudder < -0.1: reward += 0.05 * abs(rudder)
+                    elif encounter == 'crossing_give_way':
+                        if rudder > 0.05: reward -= 0.05 * abs(rudder)
+                        elif rudder < -0.1: reward += 0.05 * abs(rudder)
+        
+        if collision:
+            reward -= 20.0; done = True
+            print("Collision!")
         elif dist_to_goal < self.success_distance:
-            reward += 1000.0
-            done = True
-            print(f"Goal Reached! {self.scenario}")
+            reward += 50.0; done = True
+            print("Goal Reached!")
             
-        if not (-50 < self.state[0] < 150 and -50 < self.state[1] < 150):
-            reward -= 500.0
-            done = True
-        
-        if self.step_count >= self.max_steps:
-            done = True
-            truncated = True
-
+        if not (-20 < self.state[0] < 350 and -20 < self.state[1] < 120):
+            reward -= 10.0; done = True
+            
+        if self.step_count >= self.max_steps: done = True; truncated = True
         self.prev_dist_to_goal = dist_to_goal
         
         return self._get_obs(), reward, done, truncated, {}
