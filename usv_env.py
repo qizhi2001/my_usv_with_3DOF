@@ -91,7 +91,7 @@ class USVColregsEnv(gym.Env):
         self.dynamics = ShipDynamics(dt=0.1) 
         
         # 判定参数
-        self.collision_distance = 5.0
+        self.collision_distance = 3.0
         self.success_distance = 10.0
         
         # 固定航线: (0,50) -> (300,50)
@@ -103,14 +103,15 @@ class USVColregsEnv(gym.Env):
         
         # 调节障碍物数量
         self.max_obstacles = 8 # 可观测到的最大障碍物数量
-        self.num_obstacles_in_env = 10  # 环境中实际生成的障碍物数量
+        self.num_obstacles_in_env = 8  # 环境中实际生成的障碍物数量
         
-        # [修改] 观测空间增加一位 "Visibility Flag"
-        # 每个障碍物: [rel_x, rel_y, v, rel_psi, is_visible]
-        # 虽然 obs_dim 变大了一点，但信息更明确
+        # 障碍物状态管理
+        self.obstacles = [] # [x, y, psi, u]
+        self.patrol_routes = [] # 存储每个障碍物的 [PointA, PointB]
+        self.patrol_targets = [] # 存储当前正在前往的目标点索引 (0 或 1)
+        
         obs_per_obstacle = 5 
         obs_dim = 6 + 2 + self.max_obstacles * obs_per_obstacle + 2
-        
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32)
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
 
@@ -126,70 +127,138 @@ class USVColregsEnv(gym.Env):
         self.state = np.concatenate([self.dynamics.eta, self.dynamics.nu])
         self.last_action = np.array([0.0, 0.0])
         
-        # [修改] 生成混合类型的障碍物 (动+静)
-        self.obstacles = self._spawn_mixed_obstacles()
+        # [修改] 初始化巡逻障碍物
+        self._init_patrol_obstacles()
         
         self.step_count = 0
         self.max_steps = 1500 
         self.prev_dist_to_goal = np.linalg.norm(self.goal_pos - self.state[0:2])
-        
-        return self._get_obs(), {}
 
-    def _spawn_mixed_obstacles(self):
-        """
-        生成混合障碍物环境：
-        - 70% 概率生成移动船只 (Dynamic Ships)
-        - 30% 概率生成静止障碍物 (Static Obstacles)
-        """
-        obstacles = []
+        return self._get_obs(), {}
+    
+    def _init_patrol_obstacles(self):
+        """ 初始化所有障碍物的巡逻路线 """
+        self.obstacles = []
+        self.patrol_routes = []
+        self.patrol_targets = []
+        
         for _ in range(self.num_obstacles_in_env):
-            valid_pos = False
-            attempts = 0
-            while not valid_pos and attempts < 100:
-                # 随机位置分布在航道内
-                rx = np.random.uniform(50, 280)
-                ry = np.random.uniform(15, 85)
+            valid_route = False
+            while not valid_route:
+                # 随机生成起点 A 和终点 B
+                # 限制在河道区域内 (X: 30~280, Y: 10~90)
                 
-                # 随机类型判断
-                if np.random.random() < 0.3:
-                    # [静止障碍物]
-                    r_head = np.random.uniform(-math.pi, math.pi) # 随机朝向模拟不规则形状
-                    r_spd = 0.0 # 速度为 0
+                # 模式 1: 垂直穿越 (Crossers) - 占比 50%
+                if np.random.random() < 0.5:
+                    x_base = np.random.uniform(50, 280)
+                    pt_a = np.array([x_base + np.random.uniform(-10, 10), 10.0])
+                    pt_b = np.array([x_base + np.random.uniform(-10, 10), 90.0])
+                
+                # 模式 2: 水平巡逻 (Head-on/Overtake) - 占比 50%
                 else:
-                    # [动态船只]
-                    r_head = np.random.uniform(-math.pi, math.pi)
-                    r_spd = np.random.uniform(0.5, 2.0)
+                    y_base = np.random.uniform(20, 80)
+                    x_start = np.random.uniform(50, 200)
+                    pt_a = np.array([x_start, y_base])
+                    pt_b = np.array([x_start + 100.0, y_base + np.random.uniform(-10, 10)])
+
+                # 随机交换起点终点，让有的船向下走，有的向上走
+                if np.random.random() < 0.5:
+                    pt_a, pt_b = pt_b, pt_a
                 
-                # 安全距离检查
-                dist_to_usv = np.linalg.norm([rx - self.state[0], ry - self.state[1]])
+                # 检查起点是否离 USV 太近
+                if np.linalg.norm(pt_a - self.state[0:2]) > 40.0:
+                    valid_route = True
+                    
+                    # 计算初始朝向
+                    dx = pt_b[0] - pt_a[0]
+                    dy = pt_b[1] - pt_a[1]
+                    heading = math.atan2(dy, dx)
+                    speed = np.random.uniform(0.5, 1.5)
+                    
+                    # 添加到列表
+                    self.obstacles.append(np.array([pt_a[0], pt_a[1], heading, speed]))
+                    self.patrol_routes.append([pt_a, pt_b])
+                    self.patrol_targets.append(1) # 初始目标是点 B (索引1)
+
+    def _update_patrol_obstacles(self):
+        """ [核心逻辑] 更新障碍物位置，实现往复运动 """
+        for i in range(len(self.obstacles)):
+            obs = self.obstacles[i]
+            target_idx = self.patrol_targets[i]
+            target_pos = self.patrol_routes[i][target_idx]
+            
+            # 1. 计算当前距离目标的距离
+            current_pos = obs[0:2]
+            dist_to_target = np.linalg.norm(target_pos - current_pos)
+            
+            # 2. 如果到达目标点 (距离 < 5m)，切换目标
+            if dist_to_target < 5.0:
+                # 切换目标索引 (0->1, 1->0)
+                self.patrol_targets[i] = 1 - target_idx
+                target_idx = self.patrol_targets[i]
+                target_pos = self.patrol_routes[i][target_idx]
+            
+            # 3. 更新航向 (指向当前目标)
+            dx = target_pos[0] - current_pos[0]
+            dy = target_pos[1] - current_pos[1]
+            desired_heading = math.atan2(dy, dx)
+            
+            # 简单地将朝向设为目标方向 (障碍物瞬间转向，或者你可以加个平滑)
+            obs[2] = desired_heading
+            
+            # 4. 移动位置
+            # dt 已经在 step 外层循环处理了，这里只算单步位移
+            # 注意：env.step 里循环了 5 次 dynamics.step
+            # 所以这里的位移也要匹配 dt
+            pass # 实际位移在 step 函数的主循环里统一处理
+
+    # def _spawn_mixed_obstacles(self):
+    #     """
+    #     生成混合障碍物环境：
+    #     - 70% 概率生成移动船只 (Dynamic Ships)
+    #     - 30% 概率生成静止障碍物 (Static Obstacles)
+    #     """
+    #     obstacles = []
+    #     for _ in range(self.num_obstacles_in_env):
+    #         valid_pos = False
+    #         attempts = 0
+    #         while not valid_pos and attempts < 100:
+    #             # 随机位置分布在航道内
+    #             rx = np.random.uniform(50, 280)
+    #             ry = np.random.uniform(15, 85)
                 
-                # 防重叠检查
-                too_close = False
-                for existing in obstacles:
-                    if np.linalg.norm([rx - existing[0], ry - existing[1]]) < 20:
-                        too_close = True; break
+    #             # 随机类型判断
+    #             if np.random.random() < 0.3:
+    #                 # [静止障碍物]
+    #                 r_head = np.random.uniform(-math.pi, math.pi) # 随机朝向模拟不规则形状
+    #                 r_spd = 0.0 # 速度为 0
+    #             else:
+    #                 # [动态船只]
+    #                 r_head = np.random.uniform(-math.pi, math.pi)
+    #                 r_spd = np.random.uniform(0.5, 2.0)
                 
-                if dist_to_usv > 60.0 and not too_close:
-                    obstacles.append(np.array([rx, ry, r_head, r_spd]))
-                    valid_pos = True
-                attempts += 1
+    #             # 安全距离检查
+    #             dist_to_usv = np.linalg.norm([rx - self.state[0], ry - self.state[1]])
                 
-            if not valid_pos: 
-                # 无法放置时，放到地图外
-                obstacles.append(np.array([400.0, 400.0, 0, 0]))
-        return obstacles
+    #             # 防重叠检查
+    #             too_close = False
+    #             for existing in obstacles:
+    #                 if np.linalg.norm([rx - existing[0], ry - existing[1]]) < 20:
+    #                     too_close = True; break
+                
+    #             if dist_to_usv > 60.0 and not too_close:
+    #                 obstacles.append(np.array([rx, ry, r_head, r_spd]))
+    #                 valid_pos = True
+    #             attempts += 1
+                
+    #         if not valid_pos: 
+    #             # 无法放置时，放到地图外
+    #             obstacles.append(np.array([400.0, 400.0, 0, 0]))
+    #     return obstacles
 
     def _calculate_cross_track_error(self):
-        # """ 计算偏航误差 (CTE) """
-        # p = self.state[0:2]; a = self.start_pos; b = self.goal_pos
-        # ab = b - a; ap = p - a
-        # t = np.dot(ap, ab) / np.dot(ab, ab)
-        # t = np.clip(t, 0, 1)
-        # closest_point = a + t * ab
-        # return np.linalg.norm(p - closest_point)
         """计算当前位置到中心航线(y=50)的垂直距离"""
-        # 既然是直线航线，CTE 就是 abs(y - 50)
-        # 这比向量投影更直接、更鲁棒
+        # 直线航线，CTE 就是 abs(y - 50)
         return abs(self.state[1] - 50.0)
 
     def _calculate_dcpa_tcpa(self, obs_state):
@@ -276,6 +345,11 @@ class USVColregsEnv(gym.Env):
         # 物理模拟循环
         for _ in range(5):
             self.dynamics.step(action)
+
+            # 每一步物理更新前，更新巡逻逻辑
+            self._update_patrol_obstacles()
+
+            # 更新障碍物位置
             for obs in self.obstacles:
                 # 只有速度大于 0 的障碍物才更新位置 (静止障碍物不动)
                 if obs[3] > 0:

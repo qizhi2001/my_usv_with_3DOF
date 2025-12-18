@@ -62,7 +62,7 @@ def run_simulation(model_path, run_id):
         return None, None
 
     # 强制传入不同的随机种子，防止过拟合假象
-    current_seed = 4000 + run_id
+    current_seed = 9050 + run_id
     obs, _ = env.reset(seed=current_seed)
     
     print(f"Simulating Run {run_id} (Seed: {current_seed})... ", end="", flush=True)
@@ -213,8 +213,8 @@ if __name__ == "__main__":
     # 请确保这里指向的是您最新训练的模型文件
     model_path = "models/sac_usv" 
     
-    # 运行 3 次不同的测试
-    for i in range(3):
+    # 运行 n 次不同的测试
+    for i in range(10):
         hist, steps = run_simulation(model_path, run_id=i+1)
         if hist:
             save_result_images(hist, run_id=i+1, total_steps=steps)
