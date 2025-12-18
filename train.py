@@ -1,5 +1,6 @@
 import os
 import torch
+import traceback
 from stable_baselines3 import SAC  # [修改] 导入 SAC
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback
@@ -66,12 +67,34 @@ if __name__ == "__main__":
 
     print("Start Training with SAC (Soft Actor-Critic)...")
     
-    # 建议跑 50万步 
-    model.learn(
-        total_timesteps=500_000, 
-        callback=checkpoint_callback,
-        progress_bar=True # 开启进度条
-    )
-    
-    model.save(f"{models_dir}/sac_usv")
-    print("Training Finished!")
+    try:
+        # 开始训练
+        model.learn(
+            total_timesteps=500_000, 
+            callback=checkpoint_callback,
+            progress_bar=True
+        )
+        
+        # 正常结束保存
+        model.save(f"{models_dir}/sac_usv")
+        print("Training Finished Successfully!")
+
+    except KeyboardInterrupt:
+        # 捕获 Ctrl+C 中断
+        print("\n检测到用户中断 (Ctrl+C)！正在保存紧急备份...")
+        model.save(f"{models_dir}/sac_usv_interrupted")
+        print("模型已保存，正在清理资源...")
+
+    except Exception as e:
+        # 捕获其他未知错误
+        print(f"\n训练发生错误: {e}")
+        traceback.print_exc()
+
+    finally:
+        # [最关键的一步] 无论如何都会执行
+        print("正在关闭并行环境子进程...")
+        try:
+            env.close() # 强制杀死所有 SubprocVecEnv 的 Python 子进程
+            print("环境已彻底关闭。")
+        except:
+            pass
