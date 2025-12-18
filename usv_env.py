@@ -212,50 +212,6 @@ class USVColregsEnv(gym.Env):
             # 所以这里的位移也要匹配 dt
             pass # 实际位移在 step 函数的主循环里统一处理
 
-    # def _spawn_mixed_obstacles(self):
-    #     """
-    #     生成混合障碍物环境：
-    #     - 70% 概率生成移动船只 (Dynamic Ships)
-    #     - 30% 概率生成静止障碍物 (Static Obstacles)
-    #     """
-    #     obstacles = []
-    #     for _ in range(self.num_obstacles_in_env):
-    #         valid_pos = False
-    #         attempts = 0
-    #         while not valid_pos and attempts < 100:
-    #             # 随机位置分布在航道内
-    #             rx = np.random.uniform(50, 280)
-    #             ry = np.random.uniform(15, 85)
-                
-    #             # 随机类型判断
-    #             if np.random.random() < 0.3:
-    #                 # [静止障碍物]
-    #                 r_head = np.random.uniform(-math.pi, math.pi) # 随机朝向模拟不规则形状
-    #                 r_spd = 0.0 # 速度为 0
-    #             else:
-    #                 # [动态船只]
-    #                 r_head = np.random.uniform(-math.pi, math.pi)
-    #                 r_spd = np.random.uniform(0.5, 2.0)
-                
-    #             # 安全距离检查
-    #             dist_to_usv = np.linalg.norm([rx - self.state[0], ry - self.state[1]])
-                
-    #             # 防重叠检查
-    #             too_close = False
-    #             for existing in obstacles:
-    #                 if np.linalg.norm([rx - existing[0], ry - existing[1]]) < 20:
-    #                     too_close = True; break
-                
-    #             if dist_to_usv > 60.0 and not too_close:
-    #                 obstacles.append(np.array([rx, ry, r_head, r_spd]))
-    #                 valid_pos = True
-    #             attempts += 1
-                
-    #         if not valid_pos: 
-    #             # 无法放置时，放到地图外
-    #             obstacles.append(np.array([400.0, 400.0, 0, 0]))
-    #     return obstacles
-
     def _calculate_cross_track_error(self):
         """计算当前位置到中心航线(y=50)的垂直距离"""
         # 直线航线，CTE 就是 abs(y - 50)
